@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en" >
+<head>
+  <meta charset="UTF-8">
+  <title>Untitled</title>
+  
+
+</head>
+<body>
+<!-- partial:index.partial.html -->
+<!-- wp:html -->
+<div style="padding:0;margin:0">
+  <style>
+    body { background:#121212;color:#eee;font-family:'Segoe UI',sans-serif;margin:0 }
+    .container { max-width: 900px; margin: 2rem auto; padding: 0 1rem; }
+    h2 { text-align:center; margin-bottom: 1.2rem; }
+    .auth-box,.history-box {
+      background:#1e1e1e; padding:1.25rem; border-radius:12px;
+      box-shadow:0 0 12px rgba(0,255,255,.08); margin-bottom:1.25rem;
+    }
+    .row { display:flex; gap:.5rem; flex-wrap:wrap; align-items:center }
+    .row input[type="password"], .row input[type="text"] { flex:1 1 260px; min-width: 220px }
+    .transaction {
+      border-left: 4px solid #555; margin: 1rem 0; padding:.8rem .9rem .9rem 1rem;
+      background:#2a2a2a; border-radius:8px; position:relative;
+    }
+    .transaction::before {
+      content: attr(data-number);
+      position:absolute; left:-2rem; top:.9rem; color:#ffcc00; font-weight:700; font-size: .95rem;
+    }
+    .withdraw { border-color:#ff4d4d }
+    .deposit  { border-color:#00e676 }
+    code,.mono { color:#00ffc6; font-family:ui-monospace,Menlo,Consolas,monospace }
+    input,button,select {
+      padding:10px;border:none;border-radius:6px;margin:.3rem 0;font-size:1rem;background:#333;color:#fff
+    }
+    button { background:#00bcd4; color:#fff; cursor:pointer }
+    button:hover{ filter:brightness(1.05) }
+    .note-save { background:#4caf50; margin-left:8px }
+    .reset-btn { background:#e53935 }
+    .muted { color:#bdbdbd }
+    .grid { display:grid; grid-template-columns: 1fr auto; gap:.4rem .75rem }
+    .filters { display:flex; gap:.5rem; flex-wrap:wrap; margin:.5rem 0 0 }
+    .pill { background:#0f0f0f; border:1px solid #3a3a3a; padding:.35rem .6rem; border-radius:999px }
+    .copy-btn { padding:.25rem .5rem; font-size:.85rem; border:1px solid #444; background:#222 }
+  </style>
+
+  <div class="container">
+    <h2>🔒 Transaction History Viewer</h2>
+
+    <!-- Auth -->
+    <div class="auth-box">
+      <div class="row">
+        <input id="password" type="password" placeholder="Enter admin password" />
+        <button onclick="verifyPassword()">Unlock</button>
+      </div>
+      <div class="muted" style="font-size:.9rem">
+        Tip: This gate is client-side. For production, protect your API server-side (JWT/session/CORS).
+      </div>
+    </div>
+
+    <!-- Filters + History -->
+    <div id="history" class="history-box" style="display:none">
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <h3 style="margin:.2rem 0" id="histTitle">📜 Transaction History</h3>
+        <div class="filters">
+          <select id="filterType" onchange="renderHistory()">
+            <option value="all">All</option>
+            <option value="deposit">Deposit</option>
+            <option value="withdraw">Withdraw</option>
+          </select>
+          <input id="searchBox" type="text" placeholder="Search email / order / txid…" oninput="renderHistory()" />
+          <span class="pill" id="countPill">0</span>
+        </div>
+      </div>
+      <div id="historyList"></div>
+    </div>
+
+    <!-- Reset -->
+    <div class="auth-box">
+      <div class="row">
+        <input id="resetPass" type="password" placeholder="Enter reset password" />
+        <button class="reset-btn" onclick="resetHistory()">🗑️ Reset History</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- sounds -->
+  <audio id="withdrawSound" src="withdraw.mp3" preload="auto"></audio>
+  <audio id="depositSound"  src="deposit.mp3"  preload="auto"></audio>
+
+  <script>
+    /************ CONFIG ************/
+    const CORRECT_PASSWORD = 'admin123';   // client-side gate (for convenience only)
+    const RESET_PASSWORD   = 'reset123';
+
+    // Backend endpoints (adjust if needed)
+    const API_LIST  = '/api/requests';
+    const API_NOTE  = (orderId) => `/api/requests/${encodeURIComponent(orderId)}/note`;
+    const API_RESET = '/api/requests/reset';
+
+    /************ STATE ************/
+    let AUThed = false;
+    let RAW = [];            // raw records from backend/local
+    let VIEW = [];           // filtered/sorted records
+    let LAST_SOURCE = 'local'; // 'backend' | 'local'
+
+    /************ UTILS ************/
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, s => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
+    const play = (id) => { const a=document.getElementById(id); a && a.play().catch(()=>{}); };
+    const fmtMoney = (n) => Number(n||0).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
+
+    function matchesSearch(r, q) {
+      if (!q) return true;
+      q = q.toLowerCase();
+      return [r.email, r.order_id, r.txid, r.cr_number, r.coin, r.type]
+        .filter(Boolean)
+        .some(v => String(v).toLowerCase().includes(q));
+    }
+
+    /************ AUTH ************/
+    async function verifyPassword() {
+      const pwd = document.getElementById('password').value;
+      if (pwd !== CORRECT_PASSWORD) { alert('Incorrect password'); return; }
+      AUThed = true;
+      document.getElementById('history').style.display = 'block';
+      await loadHistory();
+    }
+
+    /************ LOAD ************/
+    async function loadHistory() {
+      // Try backend first
+      try {
+        const res = await fetch(API_LIST, { headers: { 'x-admin-key': document.getElementById('password').value }});
+        if (!res.ok) throw new Error('backend not ok');
+        RAW = await res.json();
+        LAST_SOURCE = 'backend';
+      } catch (e) {
+        // Fallback to localStorage
+        RAW = JSON.parse(localStorage.getItem('cashier_requests') || '[]');
+        LAST_SOURCE = 'local';
+      }
+
+      // Normalize + sort DESC by timestamp (fallback to newest first by array order)
+      RAW = (RAW || []).map((r,i)=>({
+        ...r,
+        // tolerate multiple field names from older forms
+        package_type: r.package_type ?? r.trade_type ?? 'OnexGain Signal',
+        trade_type: r.trade_type ?? '',
+        amount: Number(r.amount ?? 0),
+        type: (r.type || 'Deposit'),
+        order_id: r.order_id ?? r.cr_number ?? `IDX-${i}`,
+        coin: r.coin ?? 'USDT',
+        timestamp: r.timestamp ?? '',
+        network: r.network ?? '',
+        wallet_address: r.wallet_address ?? '',
+        note: r.note ?? ''
+      }));
+
+      // Attempt robust date sort
+      const parsed = RAW.map((r,i)=>({i, r, d: Date.parse(r.timestamp?.replace?.(/(\d{2})\/(\d{2})\/(\d{4})/,'$3-$2-$1')) || 0}));
+      parsed.sort((a,b)=> b.d - a.d || b.i - a.i);
+      RAW = parsed.map(p=>p.r);
+
+      renderHistory();
+    }
+
+    /************ RENDER ************/
+    function renderHistory() {
+      const typeFilter = (document.getElementById('filterType')?.value || 'all').toLowerCase();
+      const q = document.getElementById('searchBox')?.value || '';
+      const list = document.getElementById('historyList');
+      const title = document.getElementById('histTitle');
+      const pill = document.getElementById('countPill');
+
+      VIEW = RAW.filter(r => (typeFilter==='all' || r.type?.toLowerCase()===typeFilter))
+                .filter(r => matchesSearch(r,q));
+
+      title.textContent = `📜 Transaction History (${VIEW.length} entries) — ${LAST_SOURCE}`;
+      pill.textContent = VIEW.length;
+      list.innerHTML = '';
+
+      if (!VIEW.length) {
+        list.innerHTML = '<p class="muted">No transaction records found.</p>';
+        return;
+      }
+
+      VIEW.forEach((req, index) => {
+        const typeClass = (req.type || 'deposit').toLowerCase()==='withdraw' ? 'withdraw' : 'deposit';
+        const displayIndex = index + 1;
+        const div = document.createElement('div');
+        div.className = `transaction ${typeClass}`;
+        div.setAttribute('data-number', displayIndex);
+
+        const html = `
+          <div class="grid">
+            <div><b>${esc(req.type || 'Deposit')}</b> — <b>$${fmtMoney(req.amount)}</b></div>
+            <div style="text-align:right" class="muted">${esc(req.timestamp || '')}</div>
+
+            <div>📦 Package: <code class="mono">${esc(req.package_type)}</code></div>
+            <div>🪙 Coin: <code class="mono">${esc(req.coin)}</code></div>
+
+            <div>📧 Email: <code class="mono">${esc(req.email || '—')}</code></div>
+            <div>🧾 Order ID: <code class="mono">${esc(req.order_id)}</code></div>
+
+            ${req.cr_number ? `<div>🧠 CR: <code class="mono">${esc(req.cr_number)}</code></div>` : '<div></div>'}
+            <div>🔗 Network: <code class="mono">${esc(req.network || 'N/A')}</code></div>
+
+            <div>🏦 Wallet: <code class="mono" id="w-${esc(req.order_id)}">${esc(req.wallet_address || 'N/A')}</code></div>
+            <div>
+              <button class="copy-btn" onclick="copyText('w-${esc(req.order_id)}')">Copy</button>
+            </div>
+
+            <div style="grid-column:1 / -1">📄 Note:
+              <span id="note-${esc(req.order_id)}">${esc(req.note || '')}</span>
+            </div>
+            <div style="grid-column:1 / -1">
+              <input type="text" id="input-note-${esc(req.order_id)}" placeholder="Add/Edit note" value="${esc(req.note || '')}">
+              <button class="note-save" onclick="saveNote('${esc(req.order_id)}')">💾 Save</button>
+            </div>
+
+            ${req.txid ? `<div style="grid-column:1 / -1">📌 TXID:
+              <code class="mono" id="tx-${esc(req.order_id)}">${esc(req.txid)}</code>
+              <button class="copy-btn" onclick="copyText('tx-${esc(req.order_id)}')">Copy</button>
+            </div>` : '' }
+          </div>
+        `;
+        div.innerHTML = html;
+        list.appendChild(div);
+
+        // sound
+        play(typeClass==='withdraw' ? 'withdrawSound' : 'depositSound');
+      });
+    }
+
+    function copyText(elId){
+      const el = document.getElementById(elId);
+      if (!el) return;
+      const txt = el.innerText || el.textContent || '';
+      navigator.clipboard.writeText(txt).then(()=>{}).catch(()=>{});
+    }
+
+    /************ SAVE NOTE ************/
+    async function saveNote(orderId) {
+      const input = document.getElementById(`input-note-${orderId}`);
+      const span  = document.getElementById(`note-${orderId}`);
+      if (!input || !span) return;
+
+      const newNote = input.value;
+
+      // optimistic UI
+      span.textContent = newNote;
+
+      // Update local copy (RAW)
+      const r = RAW.find(x => x.order_id === orderId);
+      if (r) r.note = newNote;
+
+      // Save to backend if available
+      let ok = false;
+      try {
+        const res = await fetch(API_NOTE(orderId), {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-admin-key': document.getElementById('password').value
+          },
+          body: JSON.stringify({ note: newNote })
+        });
+        ok = res.ok;
+      } catch(_) { ok = false; }
+
+      // Always reflect into localStorage as well (autosave)
+      try {
+        const key='cashier_requests';
+        const hist = JSON.parse(localStorage.getItem(key) || '[]');
+        const item = hist.find(x => (x.order_id||x.cr_number) === orderId);
+        if (item) item.note = newNote;
+        localStorage.setItem(key, JSON.stringify(hist));
+      } catch(_) {}
+
+      alert(ok ? '✅ Note saved (backend + local)' : '✅ Note saved locally (backend unavailable)');
+    }
+
+    /************ RESET ************/
+    async function resetHistory() {
+      const pass = document.getElementById('resetPass').value;
+      if (pass !== RESET_PASSWORD) { alert('❌ Wrong reset password'); return; }
+
+      // Try backend reset
+      let backendCleared = false;
+      try {
+        const res = await fetch(API_RESET, {
+          method: 'POST',
+          headers: { 'x-admin-key': document.getElementById('password').value }
+        });
+        backendCleared = res.ok;
+      } catch(_) {}
+
+      // Always clear local
+      localStorage.removeItem('cashier_requests');
+
+      document.getElementById('historyList').innerHTML = '<p>🧹 History cleared successfully.</p>';
+      document.getElementById('countPill').textContent = '0';
+      alert(backendCleared ? '🧹 Cleared (backend + local)' : '🧹 Cleared locally (backend unavailable)');
+    }
+  </script>
+</div>
+<!-- /wp:html -->
+<!-- partial -->
+  
+</body>
+</html>
